@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
-codex-multi: OpenAI Codex / ChatGPT 桌面客户端多账号并行管理工具 (macOS)
+codex-multi: Multi-Account Parallel Desktop Manager for OpenAI Codex / ChatGPT (macOS)
+OpenAI Codex / ChatGPT 桌面客户端多账号同屏并行管理工具 (macOS)
 
-核心特性：
-1. 官方底层三参数隔离（CODEX_HOME + CODEX_ELECTRON_USER_DATA_PATH + --user-data-dir），
-   多账号同时在线、并发运行，不破坏官方应用签名与自动更新。
-2. 支持「共享本地项目与会话历史（默认）」与「完全隔离历史（--isolated-history）」两种模式：
-   - 默认通过官方 `sqlite_home` 多进程 WAL 模式与软链接共享全部本地项目、历史记录、
-     AGENTS.md、skills 与 rules，仅隔离各账号登录态 (`auth.json`) 与窗口状态。
-   - 自动暂停分身窗口中的重复后台定时任务（automations），防止同一任务触发多次。
-3. 自动提取原版高清图标，使用 macOS 原生 AppKit 编译带彩色角标的独立 `.app` 启动器与
-   「一键全开」应用；再次点击已运行账号图标可零权限弹窗精准聚焦对应窗口。
+Features / 核心特性:
+1. Official 3-parameter isolation (CODEX_HOME + CODEX_ELECTRON_USER_DATA_PATH + --user-data-dir)
+   preserving Apple code signature & auto-updates.
+2. Live shared projects, conversation history (`sqlite_home` WAL + symlinks), AGENTS.md, skills & rules
+   while keeping `auth.json` strictly isolated (or `--isolated-history` for full separation).
+3. Stale Chromium SingletonLock auto-healing across Wi-Fi / hostname changes & power loss.
+4. Lossless pre-merge of existing isolated sessions before enabling history sharing.
+5. Retina color-badged `.app` launchers, zero-permission window focusing, auto-grid tiling (`tile`),
+   Zsh/Bash completions (`completions`), and automatic Chinese/English (`zh` / `en`) localization.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import argparse
 import base64
 import html
 import json
+import locale
 import os
 import plistlib
 import re
@@ -32,7 +34,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 HOME = Path.home()
 PRIMARY_CODEX_HOME = HOME / ".codex"
@@ -71,14 +73,14 @@ SHARED_GLOBAL_STATE_JSON_KEYS = [
 ]
 
 DEFAULT_COLOR_PALETTE = [
-    "#2563EB",  # 皇家蓝
-    "#059669",  # 翡翠绿
-    "#D97706",  # 琥珀橙
-    "#7C3AED",  # 紫罗兰
-    "#E11D48",  # 玫瑰红
-    "#0891B2",  # 青碧色
-    "#4F46E5",  # 靛蓝色
-    "#EA580C",  # 暖橘色
+    "#2563EB",  # Royal Blue / 皇家蓝
+    "#059669",  # Emerald / 翡翠绿
+    "#D97706",  # Amber / 琥珀橙
+    "#7C3AED",  # Violet / 紫罗兰
+    "#E11D48",  # Rose / 玫瑰红
+    "#0891B2",  # Cyan / 青碧色
+    "#4F46E5",  # Indigo / 靛蓝色
+    "#EA580C",  # Orange / 暖橘色
 ]
 
 CANDIDATE_APP_PATHS = [
@@ -87,6 +89,49 @@ CANDIDATE_APP_PATHS = [
     HOME / "Applications" / "ChatGPT.app",
     HOME / "Applications" / "Codex.app",
 ]
+
+
+def detect_lang() -> str:
+    override = os.environ.get("CODEX_MULTI_LANG", "").strip().lower()
+    if override.startswith("en"):
+        return "en"
+    if override.startswith("zh"):
+        return "zh"
+
+    for env_key in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        val = os.environ.get(env_key, "").lower()
+        if val.startswith("zh"):
+            return "zh"
+        if val.startswith("en"):
+            return "en"
+
+    # Check macOS AppleLanguages preference when LANG is C / UTF-8
+    try:
+        res = subprocess.run(
+            ["/usr/bin/defaults", "read", "-g", "AppleLanguages"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode == 0:
+            first_match = re.search(r'"?([a-zA-Z-]+)"?', res.stdout.splitlines()[1] if len(res.stdout.splitlines()) > 1 else "")
+            if first_match and first_match.group(1).lower().startswith("zh"):
+                return "zh"
+            if first_match:
+                return "en"
+    except Exception:
+        pass
+
+    loc = (locale.getlocale()[0] or "").lower()
+    return "zh" if "zh" in loc else "en"
+
+
+LANG = detect_lang()
+
+
+def tr(zh: str, en: str) -> str:
+    return zh if LANG == "zh" else en
 
 
 def resolve_icon_swift_script() -> Path:
@@ -147,7 +192,12 @@ def slugify(name: str) -> str:
 def validate_slug(slug: str) -> str:
     s = slug.strip().lower()
     if not re.match(r"^[a-z0-9][a-z0-9_-]{0,31}$", s):
-        raise ValueError(f"无效的目录标识 '{slug}'：仅允许小写字母、数字、下划线和连字符，且需以字母或数字开头。")
+        raise ValueError(
+            tr(
+                f"无效的目录标识 '{slug}'：仅允许小写字母、数字、下划线和连字符，且需以字母或数字开头。",
+                f"Invalid profile slug '{slug}': must start with a-z/0-9 and contain only lowercase letters, digits, '_' or '-'.",
+            )
+        )
     return s
 
 
@@ -164,15 +214,20 @@ def auto_badge(name: str) -> str:
     m = re.match(r"^([\u4e00-\u9fff])[\u4e00-\u9fff]+(\d+)$", name)
     if m:
         return f"{m.group(1)}{m.group(2)}"
-    return name[:2]
+    m_en = re.match(r"^([A-Za-z])[A-Za-z_-]*(\d+)$", name)
+    if m_en:
+        return f"{m_en.group(1).upper()}{m_en.group(2)}"
+    return name[:3] if name.isascii() else name[:2]
 
 
-def make_default_primary_profile(name: str = "主账号") -> Dict[str, Any]:
+def make_default_primary_profile(name: Optional[str] = None) -> Dict[str, Any]:
+    default_label = name or tr("主账号", "Primary")
+    default_badge = auto_badge(default_label) if name else tr("主", "P1")
     return {
-        "name": name,
+        "name": default_label,
         "slug": "primary",
         "mode": "primary",
-        "badge": auto_badge(name) if name != "主账号" else "主",
+        "badge": default_badge,
         "color": DEFAULT_COLOR_PALETTE[0],
         "share_history": True,
         "share_skills": True,
@@ -234,14 +289,16 @@ def adapt_config_toml_for_profile(
     raw_toml: str,
     target_home: Path,
     share_history: bool = True,
+    primary_home: Optional[Path] = None,
 ) -> str:
     """
-    将主账号 config.toml 安全适配到分身目录：
-    1. 若开启历史共享（默认），注入官方 `sqlite_home = "<主目录>"` 实现多进程 WAL 共享项目与会话库；
-       若关闭历史共享（--isolated-history），移除指向主目录的 sqlite_home。
-    2. 修正内置 MCP/插件环境变量中硬编码的主目录路径，确保 auth.json 严格隔离。
+    Adapt primary config.toml for an isolated profile:
+    1. Inject `sqlite_home = "<primary_home>"` when share_history=True so all instances
+       concurrently share `state_5.sqlite` / `thread_history_1.sqlite` via SQLite WAL;
+       strip primary `sqlite_home` when share_history=False.
+    2. Rewrite hardcoded primary CODEX_HOME references in MCP env blocks so `auth.json` stays isolated.
     """
-    primary_str = str(PRIMARY_CODEX_HOME)
+    primary_str = str(primary_home or PRIMARY_CODEX_HOME)
     target_str = str(target_home)
     lines = raw_toml.splitlines()
     out_lines: List[str] = []
@@ -260,13 +317,19 @@ def adapt_config_toml_for_profile(
                 line = f'sqlite_home = "{primary_str}"'
             else:
                 continue
-        elif stripped.startswith("CODEX_HOME") and primary_str in line:
-            line = line.replace(primary_str, target_str)
-        elif stripped.startswith("NODE_REPL_TRUSTED_CODE_PATHS") and primary_str in line:
-            if target_str not in line:
-                line = line.replace(primary_str, f"{target_str}:{primary_str}", 1)
-        elif stripped.startswith("source") and f"{primary_str}/.tmp/" in line:
-            line = line.replace(primary_str, target_str)
+        elif stripped.startswith("CODEX_HOME") and f'"{primary_str}"' in line:
+            line = line.replace(f'"{primary_str}"', f'"{target_str}"')
+        elif stripped.startswith("NODE_REPL_TRUSTED_CODE_PATHS") and "=" in line:
+            m_val = re.search(r'"([^"]*)"', line)
+            if m_val:
+                parts = m_val.group(1).split(":")
+                if primary_str in parts and target_str not in parts:
+                    idx = parts.index(primary_str)
+                    parts.insert(idx, target_str)
+                    new_val = ":".join(parts)
+                    line = line[: m_val.start(1)] + new_val + line[m_val.end(1) :]
+        elif stripped.startswith("source") and f'"{primary_str}/.tmp/' in line:
+            line = line.replace(f'"{primary_str}/.tmp/', f'"{target_str}/.tmp/')
         out_lines.append(line)
 
     if share_history and not has_sqlite_home and not inserted_sqlite_home:
@@ -286,6 +349,97 @@ def extract_extra_project_blocks(existing_toml: str, primary_toml: str) -> str:
     return ("\n\n" + "\n\n".join(extras) + "\n") if extras else ""
 
 
+def merge_isolated_sessions_into_primary(codex_home: Path) -> Optional[str]:
+    """
+    Before replacing a non-symlink `sessions/` folder with a symlink to `~/.codex/sessions`,
+    losslessly merge any standalone `.jsonl` rollout files and `state_5.sqlite` / `thread_history_1.sqlite`
+    rows back into `~/.codex` so zero prior local conversations are hidden or lost.
+    """
+    iso_sessions = codex_home / "sessions"
+    if not iso_sessions.exists() or iso_sessions.is_symlink() or not PRIMARY_CODEX_HOME.exists():
+        return None
+
+    copied_files = 0
+    for src in iso_sessions.rglob("*.jsonl"):
+        rel = src.relative_to(iso_sessions)
+        dst = PRIMARY_CODEX_HOME / "sessions" / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if not dst.exists():
+            shutil.copy2(src, dst)
+            copied_files += 1
+
+    iso_idx = codex_home / "session_index.jsonl"
+    pri_idx = PRIMARY_CODEX_HOME / "session_index.jsonl"
+    if iso_idx.exists() and not iso_idx.is_symlink() and pri_idx.exists():
+        try:
+            existing = set(pri_idx.read_text(encoding="utf-8").splitlines())
+            with pri_idx.open("a", encoding="utf-8") as f:
+                for line in iso_idx.read_text(encoding="utf-8").splitlines():
+                    if line.strip() and line not in existing:
+                        f.write(line + "\n")
+        except Exception:
+            pass
+
+    iso_state = codex_home / "state_5.sqlite"
+    pri_state = PRIMARY_CODEX_HOME / "state_5.sqlite"
+    merged_threads = 0
+    if iso_state.exists() and not iso_state.is_symlink() and pri_state.exists():
+        try:
+            conn = sqlite3.connect(str(pri_state), timeout=15.0)
+            conn.execute("ATTACH DATABASE ? AS iso_db", (str(iso_state),))
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(threads)").fetchall()]
+            if cols:
+                before_cnt = conn.execute("SELECT count(*) FROM main.threads").fetchone()[0]
+                select_cols = [
+                    "replace(rollout_path, ?, ?)" if c == "rollout_path" else c
+                    for c in cols
+                ]
+                params: Tuple[Any, ...] = (
+                    (str(codex_home), str(PRIMARY_CODEX_HOME)) if "rollout_path" in cols else ()
+                )
+                conn.execute(
+                    f"INSERT OR IGNORE INTO main.threads ({','.join(cols)}) "
+                    f"SELECT {','.join(select_cols)} FROM iso_db.threads",
+                    params,
+                )
+                after_cnt = conn.execute("SELECT count(*) FROM main.threads").fetchone()[0]
+                merged_threads = max(0, after_cnt - before_cnt)
+            for tbl in ("thread_spawn_edges", "thread_sections", "thread_attachments", "session_model_ids"):
+                try:
+                    conn.execute(f"INSERT OR IGNORE INTO main.{tbl} SELECT * FROM iso_db.{tbl}")
+                except Exception:
+                    pass
+            conn.commit()
+            conn.execute("DETACH DATABASE iso_db")
+            conn.close()
+        except Exception:
+            pass
+
+    iso_th = codex_home / "thread_history_1.sqlite"
+    pri_th = PRIMARY_CODEX_HOME / "thread_history_1.sqlite"
+    if iso_th.exists() and not iso_th.is_symlink() and pri_th.exists():
+        try:
+            conn = sqlite3.connect(str(pri_th), timeout=15.0)
+            conn.execute("ATTACH DATABASE ? AS iso_th", (str(iso_th),))
+            for tbl in ("thread_turns", "thread_items", "thread_history_projection_state"):
+                try:
+                    conn.execute(f"INSERT OR IGNORE INTO main.{tbl} SELECT * FROM iso_th.{tbl}")
+                except Exception:
+                    pass
+            conn.commit()
+            conn.execute("DETACH DATABASE iso_th")
+            conn.close()
+        except Exception:
+            pass
+
+    if copied_files or merged_threads:
+        return tr(
+            f"已无损归并 {copied_files} 个会话文件",
+            f"merged {copied_files} isolated session file(s)",
+        )
+    return None
+
+
 def sync_desktop_ui_state(codex_home: Path, is_running: bool, force_catalog: bool = False) -> List[str]:
     notes: List[str] = []
     if is_running:
@@ -302,7 +456,16 @@ def sync_desktop_ui_state(codex_home: Path, is_running: bool, force_catalog: boo
                     if k in p_data:
                         d_data[k] = p_data[k]
             else:
-                d_data = p_data
+                d_data = dict(p_data)
+                # Slightly cascade initial window bounds so newly opened profiles don't overlap 100%
+                bounds = d_data.get("electron-main-window-bounds")
+                if isinstance(bounds, dict) and "x" in bounds and "y" in bounds:
+                    offset = (abs(hash(str(codex_home))) % 5 + 1) * 28
+                    d_data["electron-main-window-bounds"] = {
+                        **bounds,
+                        "x": int(bounds["x"]) + offset,
+                        "y": int(bounds["y"]) + offset,
+                    }
             dst_json.write_text(json.dumps(d_data, ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
@@ -325,7 +488,7 @@ def sync_desktop_ui_state(codex_home: Path, is_running: bool, force_catalog: boo
                 src_c.backup(dst_c)
                 dst_c.close()
                 src_c.close()
-                notes.append("已初始化桌面侧边栏状态库")
+                notes.append(tr("已初始化桌面侧边栏状态库", "initialized sidebar state DB"))
             else:
                 dst_c = sqlite3.connect(str(dst_gs_db), timeout=10.0)
                 dst_c.execute("ATTACH DATABASE ? AS p_gs", (str(src_gs_db),))
@@ -346,7 +509,7 @@ def sync_desktop_ui_state(codex_home: Path, is_running: bool, force_catalog: boo
                 dst_c.commit()
                 dst_c.execute("DETACH DATABASE p_gs")
                 dst_c.close()
-                notes.append("已同步侧边栏项目状态")
+                notes.append(tr("已同步侧边栏项目状态", "synced sidebar project state"))
         except Exception:
             pass
 
@@ -356,7 +519,7 @@ def sync_desktop_ui_state(codex_home: Path, is_running: bool, force_catalog: boo
     if src_catalog_db.exists() and (force_catalog or not dst_catalog_db.exists()):
         try:
             dst_sqlite_dir.mkdir(parents=True, exist_ok=True)
-            for wal_ext in ["-wal", "-shm"]:
+            for wal_ext in ("-wal", "-shm"):
                 p = Path(str(dst_catalog_db) + wal_ext)
                 if p.exists():
                     p.unlink()
@@ -368,11 +531,31 @@ def sync_desktop_ui_state(codex_home: Path, is_running: bool, force_catalog: boo
             dst_c.commit()
             dst_c.close()
             src_c.close()
-            notes.append("已同步本地历史会话目录索引")
+            notes.append(tr("已同步本地历史会话目录索引", "synced local session catalog"))
         except Exception:
             pass
 
     return notes
+
+
+def clean_stale_singleton_locks(profile: Dict[str, Any]) -> bool:
+    """
+    Auto-heal dangling Chromium SingletonLock/Cookie/Socket symlinks left behind after
+    a power loss or MacBook Wi-Fi DHCP hostname change (only called when NO live process is running).
+    """
+    if profile.get("mode") == "primary":
+        return False
+    user_data = Path(profile["user_data"])
+    cleaned = False
+    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        p = user_data / name
+        if p.is_symlink() or p.exists():
+            try:
+                p.unlink()
+                cleaned = True
+            except OSError:
+                pass
+    return cleaned
 
 
 def ensure_profile_initialized(
@@ -382,7 +565,7 @@ def ensure_profile_initialized(
 ) -> List[str]:
     notes: List[str] = []
     if profile.get("mode") == "primary":
-        return ["主客户端目录（保持原样）"]
+        return [tr("主客户端目录（保持原样）", "primary directory (untouched)")]
 
     codex_home = Path(profile["codex_home"])
     user_data = Path(profile["user_data"])
@@ -391,10 +574,13 @@ def ensure_profile_initialized(
     try:
         os.chmod(codex_home, 0o700)
         os.chmod(user_data, 0o700)
+        auth_p = codex_home / "auth.json"
+        if auth_p.exists():
+            os.chmod(auth_p, 0o600)
     except OSError:
         pass
 
-    # Codex 要求 memories 根目录不能是符号链接
+    # Codex requires `memories` root directory NOT to be a symlink
     mem_dir = codex_home / "memories"
     if mem_dir.is_symlink():
         mem_dir.unlink()
@@ -403,6 +589,11 @@ def ensure_profile_initialized(
     running = get_running_pid(profile) is not None
     share_history = profile.get("share_history", True)
     shared_items = get_profile_shared_items(profile)
+
+    if share_history and not running:
+        merge_note = merge_isolated_sessions_into_primary(codex_home)
+        if merge_note:
+            notes.append(merge_note)
 
     linked_count = 0
     for item in shared_items:
@@ -422,7 +613,7 @@ def ensure_profile_initialized(
         dst.symlink_to(src)
         linked_count += 1
     if linked_count:
-        notes.append(f"已建立 {linked_count} 项共享软链接")
+        notes.append(tr(f"已建立 {linked_count} 项共享软链接", f"created {linked_count} shared symlink(s)"))
 
     src_cfg = PRIMARY_CODEX_HOME / "config.toml"
     dst_cfg = codex_home / "config.toml"
@@ -438,7 +629,7 @@ def ensure_profile_initialized(
             adapted += extract_extra_project_blocks(dst_cfg.read_text(encoding="utf-8"), primary_raw)
         dst_cfg.write_text(adapted, encoding="utf-8")
         os.chmod(dst_cfg, 0o600)
-        notes.append("已同步 config.toml")
+        notes.append(tr("已同步 config.toml", "synced config.toml"))
 
     if share_history:
         notes.extend(sync_desktop_ui_state(codex_home, is_running=running, force_catalog=force_sync_catalog))
@@ -547,8 +738,9 @@ def mask_email(email: str, show_full: bool = False) -> str:
 
 def get_auth_info(codex_home: Path, show_full_email: bool = False) -> Dict[str, Optional[str]]:
     auth_file = codex_home / "auth.json"
+    not_logged = tr("未登录", "Signed out")
     if not auth_file.exists():
-        return {"status": "未登录", "name": None, "email": None, "raw_email": None, "plan": None, "account_id": None}
+        return {"status": not_logged, "name": None, "email": None, "raw_email": None, "plan": None, "account_id": None}
     try:
         data = json.loads(auth_file.read_text(encoding="utf-8"))
         tokens = data.get("tokens") if isinstance(data.get("tokens"), dict) else data
@@ -563,7 +755,7 @@ def get_auth_info(codex_home: Path, show_full_email: bool = False) -> Dict[str, 
             plan = oai_auth.get("chatgpt_plan_type")
             acc_id = oai_auth.get("chatgpt_account_id")
             return {
-                "status": "已登录",
+                "status": tr("已登录", "Signed in"),
                 "name": name,
                 "email": mask_email(raw_email, show_full=show_full_email),
                 "raw_email": raw_email,
@@ -572,24 +764,46 @@ def get_auth_info(codex_home: Path, show_full_email: bool = False) -> Dict[str, 
             }
         if data.get("OPENAI_API_KEY"):
             return {"status": "API Key", "name": "API Key", "email": None, "raw_email": None, "plan": "api", "account_id": None}
-        return {"status": "已存在凭据", "name": None, "email": None, "raw_email": None, "plan": None, "account_id": None}
+        return {
+            "status": tr("已存在凭据", "Credentials present"),
+            "name": None,
+            "email": None,
+            "raw_email": None,
+            "plan": None,
+            "account_id": None,
+        }
     except Exception:
-        return {"status": "凭据异常", "name": None, "email": None, "raw_email": None, "plan": None, "account_id": None}
+        return {
+            "status": tr("凭据异常", "Invalid auth.json"),
+            "name": None,
+            "email": None,
+            "raw_email": None,
+            "plan": None,
+            "account_id": None,
+        }
 
 
 def launch_profile(profile: Dict[str, Any], focus_if_running: bool = True) -> Tuple[str, Optional[int]]:
     app_path = resolve_codex_app_path()
     if not app_path:
         raise FileNotFoundError(
-            "未找到 Codex / ChatGPT 桌面客户端（已检查 /Applications/ChatGPT.app 与 /Applications/Codex.app）。"
-            "可通过环境变量 CODEX_MULTI_APP_PATH 指定客户端路径。"
+            tr(
+                "未找到 Codex / ChatGPT 桌面客户端（已检查 /Applications/ChatGPT.app 与 /Applications/Codex.app）。"
+                "可通过环境变量 CODEX_MULTI_APP_PATH 指定路径。",
+                "Codex / ChatGPT desktop app not found in /Applications. Set CODEX_MULTI_APP_PATH to override.",
+            )
         )
 
     if os.environ.get("ANTIGRAVITY_SOURCE_METADATA") or "proxy_cert_" in os.environ.get("SSL_CERT_FILE", ""):
         print(
-            "⚠️  注意：检测到当前在 AI Agent 沙盒临时代理环境中调用启动，临时代理端口和证书会在命令结束后销毁，"
-            "可能导致新拉起的窗口显示『重连』。\n"
-            "👉 建议直接在访达/程序坞点击『Codex - 账号名.app』，或在系统自带终端中执行 `codex-multi open`！",
+            tr(
+                "⚠️  注意：检测到当前在 AI Agent 沙盒临时代理环境中调用启动，临时代理端口和证书会在命令结束后销毁，"
+                "可能导致新拉起的窗口显示『重连』。\n"
+                "👉 建议直接在访达/程序坞点击『Codex - 账号名.app』，或在系统自带终端中执行 `codex-multi open`！",
+                "⚠️  Warning: Launching from inside an AI agent's temporary sandbox proxy; ephemeral proxy/CA certs "
+                "will expire when this command exits and cause 'Reconnecting' errors.\n"
+                "👉 Launch via Finder/Dock `.app` icons or your native macOS Terminal instead!",
+            ),
             file=sys.stderr,
         )
 
@@ -600,6 +814,8 @@ def launch_profile(profile: Dict[str, Any], focus_if_running: bool = True) -> Tu
             return ("focused", pid)
         return ("already_running", pid)
 
+    # Auto-heal stale Chromium SingletonLock if hostname changed or power died while closed
+    clean_stale_singleton_locks(profile)
     ensure_profile_initialized(profile, force_sync_config=False, force_sync_catalog=False)
 
     if profile.get("mode") == "primary":
@@ -679,7 +895,7 @@ def build_single_app_bundle(
     <key>CFBundleShortVersionString</key>
     <string>{__version__}</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>4</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -696,12 +912,16 @@ def build_single_app_bundle(
     quoted_cmd = " ".join([shlex.quote(str(cli_entry))] + [shlex.quote(a) for a in cli_args])
     quoted_log = shlex.quote(str(log_path))
     osa_title = app_title.replace("\\", "\\\\").replace('"', '\\"').replace("'", "")
+    fail_msg = tr(
+        "启动失败，请查看 ~/.codex-profiles/launcher.log",
+        "Launch failed. Check ~/.codex-profiles/launcher.log",
+    )
 
     launcher_sh = f"""#!/bin/zsh
 export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin:$PATH"
 /usr/bin/python3 {quoted_cmd} >> {quoted_log} 2>&1
 if [ $? -ne 0 ]; then
-  /usr/bin/osascript -e 'display notification "启动失败，请查看 ~/.codex-profiles/launcher.log" with title "{osa_title}"' >/dev/null 2>&1
+  /usr/bin/osascript -e 'display notification "{fail_msg}" with title "{osa_title}"' >/dev/null 2>&1
 fi
 """
     launcher_file = macos_dir / "launcher"
@@ -762,17 +982,18 @@ def rebuild_all_apps(profiles: List[Dict[str, Any]]) -> List[Path]:
         built.append(app_path)
         expected_names.add(app_path.name)
 
+    open_all_title = tr("Codex - 一键全开", "Codex - Open All")
+    open_all_badge = tr("全开", "ALL")
     all_app = build_single_app_bundle(
-        app_title="Codex - 一键全开",
+        app_title=open_all_title,
         bundle_id="local.codex-multi.open-all",
-        badge_text="全开",
+        badge_text=open_all_badge,
         hex_color="#0F172A",
         cli_args=["open", "--all"],
     )
     built.append(all_app)
     expected_names.add(all_app.name)
 
-    # 清理已改名或已移除账号遗留的旧启动器 .app
     if APPS_DIR.exists():
         for existing in APPS_DIR.glob("Codex - *.app"):
             if existing.name not in expected_names:
@@ -785,36 +1006,49 @@ def rebuild_all_apps(profiles: List[Dict[str, Any]]) -> List[Path]:
 
 def check_symlinks_ok(profile: Dict[str, Any]) -> str:
     if profile.get("mode") == "primary":
-        return "主目录源"
+        return tr("主目录源", "Primary src")
     codex_home = Path(profile["codex_home"])
     shared_items = get_profile_shared_items(profile)
     existing_targets = [item for item in shared_items if (PRIMARY_CODEX_HOME / item).exists()]
     ok_items = [item for item in existing_targets if (codex_home / item).is_symlink()]
     if not profile.get("share_history", True):
-        return f"仅规则({len(ok_items)}/{len(existing_targets)})"
+        return tr(f"仅规则({len(ok_items)}/{len(existing_targets)})", f"Rules({len(ok_items)}/{len(existing_targets)})")
     cfg_path = codex_home / "config.toml"
     has_sql = cfg_path.exists() and "sqlite_home" in cfg_path.read_text(encoding="utf-8")
-    tag = "历史已通" if has_sql else "未设库"
+    tag = tr("历史已通", "Shared") if has_sql else tr("未设库", "NoDB")
     return f"{tag}({len(ok_items)}/{len(existing_targets)})"
 
 
 def cmd_status(args: argparse.Namespace) -> int:
     reg = load_registry()
     profiles = reg["profiles"]
-    print(f"\nCodex 多账号桌面端状态（共 {len(profiles)} 个账号 | v{__version__}）")
+    header_title = tr(
+        f"\nCodex 多账号桌面端状态（共 {len(profiles)} 个账号 | v{__version__}）",
+        f"\nCodex Multi-Account Desktop Status ({len(profiles)} profile(s) | v{__version__})",
+    )
+    print(header_title)
     print("=" * 98)
-    print(f"{'#':<3} {'账号名称':<10} {'类型':<8} {'运行状态':<18} {'共享状态':<16} {'当前登录凭据'}")
+    print(
+        f"{'#':<3} "
+        f"{tr('账号名称', 'Profile'):<10} "
+        f"{tr('类型', 'Mode'):<8} "
+        f"{tr('运行状态', 'State'):<18} "
+        f"{tr('共享状态', 'Sharing'):<16} "
+        f"{tr('当前登录凭据', 'Signed-in Identity')}"
+    )
     print("-" * 98)
 
     seen_identities: Dict[str, List[str]] = {}
+    signed_in_label = tr("已登录", "Signed in")
+
     for idx, p in enumerate(profiles, 1):
         pid = get_running_pid(p)
-        run_str = f"运行中 (PID {pid})" if pid else "未启动"
-        mode_str = "主客户端" if p.get("mode") == "primary" else "独立分身"
+        run_str = tr(f"运行中 (PID {pid})", f"Running ({pid})") if pid else tr("未启动", "Stopped")
+        mode_str = tr("主客户端", "Primary") if p.get("mode") == "primary" else tr("独立分身", "Isolated")
         share_str = check_symlinks_ok(p)
         auth = get_auth_info(Path(p["codex_home"]), show_full_email=args.full_email)
 
-        if auth["status"] == "已登录":
+        if auth["status"] == signed_in_label:
             parts = []
             if auth["name"]:
                 parts.append(auth["name"])
@@ -822,7 +1056,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 parts.append(f"<{auth['email']}>")
             if auth["plan"]:
                 parts.append(f"[{auth['plan']}]")
-            auth_str = " ".join(parts) if parts else "已登录"
+            auth_str = " ".join(parts) if parts else signed_in_label
             identity_key = f"{auth.get('raw_email') or ''}|{auth.get('account_id') or ''}"
             if identity_key.strip("|"):
                 seen_identities.setdefault(identity_key, []).append(p["name"])
@@ -834,8 +1068,14 @@ def cmd_status(args: argparse.Namespace) -> int:
     print("=" * 98)
     for _, names in seen_identities.items():
         if len(names) > 1:
-            print(f"⚠️  提示：{', '.join(names)} 当前登录了同一个 OpenAI 账号身份，可在对应窗口退出并重登目标账号。")
-    print(f"📁 启动器应用目录: {APPS_DIR}\n")
+            joined = ", ".join(names)
+            print(
+                tr(
+                    f"⚠️  提示：{joined} 当前登录了同一个 OpenAI 账号身份，可在对应窗口退出并重登目标账号。",
+                    f"⚠️  Notice: {joined} are signed into the same OpenAI account. Sign out in one window to switch.",
+                )
+            )
+    print(tr(f"📁 启动器应用目录: {APPS_DIR}\n", f"📁 Launcher Apps Dir: {APPS_DIR}\n"))
     return 0
 
 
@@ -844,12 +1084,11 @@ def cmd_init(args: argparse.Namespace) -> int:
     reg = load_registry()
     profiles = reg["profiles"]
 
-    # 支持 `codex-multi init 主号 分身1 分身2 ...` 一条命令批量初始化
     if args.accounts:
         primary_name = args.accounts[0]
         for p in profiles:
             if p.get("mode") == "primary":
-                if not had_registry or p["name"] == "主账号":
+                if not had_registry or p["name"] in ("主账号", "Primary"):
                     p["name"] = primary_name
                     p["badge"] = auto_badge(primary_name)
                 break
@@ -886,11 +1125,16 @@ def cmd_init(args: argparse.Namespace) -> int:
             force_sync_config=args.sync_config,
             force_sync_catalog=args.sync_config,
         )
-        note_text = "；".join(notes) if notes else "就绪"
+        note_text = ("；" if LANG == "zh" else "; ").join(notes) if notes else tr("就绪", "ready")
         print(f"✓ [{p['name']}] -> {note_text}")
     if not args.no_apps:
         built = rebuild_all_apps(profiles)
-        print(f"✓ 已生成 {len(built)} 个桌面启动器图标于: {APPS_DIR}")
+        print(
+            tr(
+                f"✓ 已生成 {len(built)} 个桌面启动器图标于: {APPS_DIR}",
+                f"✓ Built {len(built)} macOS launcher app(s) in: {APPS_DIR}",
+            )
+        )
     return 0
 
 
@@ -905,31 +1149,55 @@ def cmd_open(args: argparse.Namespace) -> int:
             action, pid = launch_profile(p, focus_if_running=False)
             if action == "already_running":
                 already_count += 1
-                print(f"• [{p['name']}] 已在运行 (PID {pid})，保持原窗口")
+                print(
+                    tr(
+                        f"• [{p['name']}] 已在运行 (PID {pid})，保持原窗口",
+                        f"• [{p['name']}] already running (PID {pid}), keeping existing window",
+                    )
+                )
             else:
                 launched_count += 1
                 pid_info = f" (PID {pid})" if pid else ""
-                print(f"🚀 [{p['name']}] 已拉起独立窗口{pid_info}")
+                print(tr(f"🚀 [{p['name']}] 已拉起独立窗口{pid_info}", f"🚀 [{p['name']}] launched{pid_info}"))
                 time.sleep(args.delay)
-        print(f"\n完成：新拉起 {launched_count} 个窗口，原有 {already_count} 个窗口保持运行。")
+        print(
+            tr(
+                f"\n完成：新拉起 {launched_count} 个窗口，原有 {already_count} 个窗口保持运行。",
+                f"\nDone: launched {launched_count} new window(s), {already_count} already running.",
+            )
+        )
         return 0
 
     if not args.target:
-        print("请指定账号名称（如 `codex-multi open 2`）或使用 `--all` 一键全开。", file=sys.stderr)
+        print(
+            tr(
+                "请指定账号名称（如 `codex-multi open 2`）或使用 `--all` 一键全开。",
+                "Specify a profile name/index (e.g. `codex-multi open 2`) or pass `--all`.",
+            ),
+            file=sys.stderr,
+        )
         return 1
 
     target = find_profile(profiles, args.target)
     if not target:
-        names = "、".join(p["name"] for p in profiles)
-        print(f"未找到账号 '{args.target}'。可选账号：{names}", file=sys.stderr)
+        names = ", ".join(p["name"] for p in profiles)
+        print(
+            tr(f"未找到账号 '{args.target}'。可选账号：{names}", f"Profile '{args.target}' not found. Available: {names}"),
+            file=sys.stderr,
+        )
         return 1
 
     action, pid = launch_profile(target, focus_if_running=True)
     if action == "focused":
-        print(f"✨ [{target['name']}] 已在运行 (PID {pid})，已将其窗口切到最前。")
+        print(
+            tr(
+                f"✨ [{target['name']}] 已在运行 (PID {pid})，已将其窗口切到最前。",
+                f"✨ [{target['name']}] is running (PID {pid}); focused window.",
+            )
+        )
     else:
         pid_info = f" (PID {pid})" if pid else ""
-        print(f"🚀 [{target['name']}] 已启动独立窗口{pid_info}。")
+        print(tr(f"🚀 [{target['name']}] 已启动独立窗口{pid_info}。", f"🚀 [{target['name']}] launched{pid_info}."))
     return 0
 
 
@@ -938,20 +1206,107 @@ def cmd_quit(args: argparse.Namespace) -> int:
     profiles = reg["profiles"]
     targets = profiles if args.all else ([find_profile(profiles, args.target)] if args.target else [])
     if not targets or targets[0] is None:
-        print("请指定要退出的账号名称，或使用 `--all`（默认保留主客户端，加 `--include-primary` 全部退出）。", file=sys.stderr)
+        print(
+            tr(
+                "请指定要退出的账号名称，或使用 `--all`（默认保留主客户端，加 `--include-primary` 全部退出）。",
+                "Specify a profile to quit, or `--all` (add `--include-primary` to also quit primary).",
+            ),
+            file=sys.stderr,
+        )
         return 1
 
     for p in targets:
         if args.all and p.get("mode") == "primary" and not args.include_primary:
-            print(f"• 跳过主客户端 [{p['name']}]（如需一并退出请加 --include-primary）")
+            print(
+                tr(
+                    f"• 跳过主客户端 [{p['name']}]（如需一并退出请加 --include-primary）",
+                    f"• Skipping primary [{p['name']}] (pass --include-primary to include it)",
+                )
+            )
             continue
         pid = get_running_pid(p)
         if not pid:
-            print(f"• [{p['name']}] 当前未运行")
+            print(tr(f"• [{p['name']}] 当前未运行", f"• [{p['name']}] is not running"))
             continue
         ok = terminate_pid(pid)
-        state = "已退出" if ok else "已发送退出信号"
+        state = tr("已退出", "stopped") if ok else tr("已发送退出信号", "termination signal sent")
         print(f"⏹ [{p['name']}] (PID {pid}) {state}")
+    return 0
+
+
+def cmd_tile(args: argparse.Namespace) -> int:
+    """Arrange all currently running Codex windows into a clean screen grid (2-col or 3-col)."""
+    reg = load_registry()
+    running: List[Tuple[str, int]] = []
+    for p in reg["profiles"]:
+        pid = get_running_pid(p)
+        if pid:
+            running.append((p["name"], pid))
+
+    if not running:
+        print(tr("当前没有正在运行的 Codex 窗口。", "No running Codex windows found."))
+        return 0
+
+    pids_js = json.dumps([pid for _, pid in running])
+    jxa = f"""
+    ObjC.import("AppKit");
+    const vf = $.NSScreen.mainScreen.visibleFrame;
+    const fullFrame = $.NSScreen.mainScreen.frame;
+    const screenX = vf.origin.x;
+    const screenY = fullFrame.size.height - (vf.origin.y + vf.size.height);
+    const screenW = vf.size.width;
+    const screenH = vf.size.height;
+
+    const pids = {pids_js};
+    const n = pids.length;
+    const cols = n <= 1 ? 1 : (n <= 4 ? 2 : 3);
+    const rows = Math.ceil(n / cols);
+    const cellW = Math.floor(screenW / cols);
+    const cellH = Math.floor(screenH / rows);
+
+    const se = Application("System Events");
+    let arranged = 0;
+    for (let i = 0; i < n; i++) {{
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        const x = Math.round(screenX + col * cellW);
+        const y = Math.round(screenY + row * cellH);
+        const procs = se.processes.whose({{unixId: pids[i]}})();
+        if (procs.length > 0 && procs[0].windows.length > 0) {{
+            const w = procs[0].windows[0];
+            w.position = [x, y];
+            w.size = [cellW, cellH];
+            arranged++;
+        }}
+        const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pids[i]);
+        if (app && !app.isNil()) {{ app.unhide(); app.activateWithOptions(1); }}
+    }}
+    arranged.toString();
+    """
+    res = subprocess.run(
+        ["/usr/bin/osascript", "-l", "JavaScript", "-e", jxa],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        print(
+            tr(
+                "⚠️  自动网格分屏需要授予终端『辅助功能 (Accessibility)』窗口控制权限：\n"
+                "   前往 系统设置 -> 隐私与安全性 -> 辅助功能，勾选当前终端应用后重试。",
+                "⚠️  Window tiling requires macOS Accessibility permission for your Terminal:\n"
+                "   System Settings -> Privacy & Security -> Accessibility -> enable your Terminal app.",
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    names_str = ", ".join(name for name, _ in running)
+    print(
+        tr(
+            f"✨ 已将 {len(running)} 个运行中的窗口自动网格平铺：{names_str}",
+            f"✨ Tiled {len(running)} running window(s) into a clean grid: {names_str}",
+        )
+    )
     return 0
 
 
@@ -962,8 +1317,13 @@ def cmd_sync_config(args: argparse.Namespace) -> int:
             continue
         running = get_running_pid(p)
         notes = ensure_profile_initialized(p, force_sync_config=True, force_sync_catalog=True)
-        extra = "（注：该窗口正在运行，重启该窗口后侧边栏缓存完整生效）" if running else ""
-        print(f"✓ [{p['name']}] {'；'.join(notes) or '已同步'}{extra}")
+        extra = (
+            tr("（注：该窗口正在运行，重启该窗口后侧边栏缓存完整生效）", " (restart this running window to reload sidebar cache)")
+            if running
+            else ""
+        )
+        sep = "；" if LANG == "zh" else "; "
+        print(f"✓ [{p['name']}] {sep.join(notes) or tr('已同步', 'synced')}{extra}")
     return 0
 
 
@@ -971,7 +1331,7 @@ def cmd_add(args: argparse.Namespace) -> int:
     reg = load_registry()
     profiles = reg["profiles"]
     if find_profile(profiles, args.name):
-        print(f"账号 '{args.name}' 已存在。", file=sys.stderr)
+        print(tr(f"账号 '{args.name}' 已存在。", f"Profile '{args.name}' already exists."), file=sys.stderr)
         return 1
 
     raw_slug = args.slug or slugify(args.name)
@@ -1000,8 +1360,17 @@ def cmd_add(args: argparse.Namespace) -> int:
     save_registry(reg)
     ensure_profile_initialized(new_profile, force_sync_config=True, force_sync_catalog=True)
     rebuild_all_apps(profiles)
-    mode_desc = "独立历史模式" if args.isolated_history else "共享全部本地项目与历史会话"
-    print(f"✓ 已新增账号 [{args.name}]（角标: {badge} | {mode_desc}），启动图标位于: {APPS_DIR}")
+    mode_desc = (
+        tr("独立历史模式", "isolated history")
+        if args.isolated_history
+        else tr("共享全部本地项目与历史会话", "shared local projects & history")
+    )
+    print(
+        tr(
+            f"✓ 已新增账号 [{args.name}]（角标: {badge} | {mode_desc}），启动图标位于: {APPS_DIR}",
+            f"✓ Added profile [{args.name}] (badge: {badge} | {mode_desc}), launcher in: {APPS_DIR}",
+        )
+    )
     return 0
 
 
@@ -1010,11 +1379,11 @@ def cmd_rename(args: argparse.Namespace) -> int:
     profiles = reg["profiles"]
     target = find_profile(profiles, args.old_name)
     if not target:
-        print(f"未找到账号 '{args.old_name}'。", file=sys.stderr)
+        print(tr(f"未找到账号 '{args.old_name}'。", f"Profile '{args.old_name}' not found."), file=sys.stderr)
         return 1
     existing_new = find_profile(profiles, args.new_name)
     if existing_new and existing_new is not target:
-        print(f"目标名称 '{args.new_name}' 已被占用。", file=sys.stderr)
+        print(tr(f"目标名称 '{args.new_name}' 已被占用。", f"Name '{args.new_name}' is already in use."), file=sys.stderr)
         return 1
 
     old_display = target["name"]
@@ -1024,7 +1393,12 @@ def cmd_rename(args: argparse.Namespace) -> int:
         target["color"] = args.color
     save_registry(reg)
     rebuild_all_apps(profiles)
-    print(f"✓ 已将 [{old_display}] 重命名为 [{args.new_name}]（角标: {target['badge']}），桌面启动器已同步更新。")
+    print(
+        tr(
+            f"✓ 已将 [{old_display}] 重命名为 [{args.new_name}]（角标: {target['badge']}），桌面启动器已同步更新。",
+            f"✓ Renamed [{old_display}] -> [{args.new_name}] (badge: {target['badge']}), launchers updated.",
+        )
+    )
     return 0
 
 
@@ -1033,16 +1407,22 @@ def cmd_remove(args: argparse.Namespace) -> int:
     profiles = reg["profiles"]
     target = find_profile(profiles, args.name)
     if not target:
-        print(f"未找到账号 '{args.name}'。", file=sys.stderr)
+        print(tr(f"未找到账号 '{args.name}'。", f"Profile '{args.name}' not found."), file=sys.stderr)
         return 1
     if target.get("mode") == "primary":
-        print("主客户端账号不可移除（如需修改显示名请使用 `codex-multi rename`）。", file=sys.stderr)
+        print(
+            tr(
+                "主客户端账号不可移除（如需修改显示名请使用 `codex-multi rename`）。",
+                "Primary profile cannot be removed (use `codex-multi rename` to change its label).",
+            ),
+            file=sys.stderr,
+        )
         return 1
 
     pid = get_running_pid(target)
     if pid:
         terminate_pid(pid)
-        print(f"⏹ 已先关闭正在运行的 [{target['name']}] (PID {pid})")
+        print(tr(f"⏹ 已先关闭正在运行的 [{target['name']}] (PID {pid})", f"⏹ Stopped running [{target['name']}] (PID {pid})"))
 
     profile_folder = Path(target["codex_home"]).parent
     reg["profiles"] = [p for p in profiles if p is not target]
@@ -1051,11 +1431,20 @@ def cmd_remove(args: argparse.Namespace) -> int:
 
     if args.purge and profile_folder.exists() and PROFILES_ROOT in profile_folder.parents:
         shutil.rmtree(profile_folder)
-        print(f"✓ 已移除账号 [{target['name']}] 并彻底清理其本地分身目录: {profile_folder}")
+        print(
+            tr(
+                f"✓ 已移除账号 [{target['name']}] 并彻底清理其本地分身目录: {profile_folder}",
+                f"✓ Removed [{target['name']}] and purged directory: {profile_folder}",
+            )
+        )
     else:
         print(
-            f"✓ 已移除账号 [{target['name']}] 的启动器与注册项。\n"
-            f"  为防误删，其分身目录仍保留在: {profile_folder}（如需彻底删除可在移除时加 --purge）"
+            tr(
+                f"✓ 已移除账号 [{target['name']}] 的启动器与注册项。\n"
+                f"  为防误删，其分身目录仍保留在: {profile_folder}（如需彻底删除可在移除时加 --purge）",
+                f"✓ Removed launcher and registry entry for [{target['name']}].\n"
+                f"  Data preserved at: {profile_folder} (pass --purge to delete permanently).",
+            )
         )
     return 0
 
@@ -1063,100 +1452,196 @@ def cmd_remove(args: argparse.Namespace) -> int:
 def cmd_rebuild_apps(args: argparse.Namespace) -> int:
     reg = load_registry()
     built = rebuild_all_apps(reg["profiles"])
-    print(f"✓ 已重新生成 {len(built)} 个启动器应用：{APPS_DIR}")
+    print(tr(f"✓ 已重新生成 {len(built)} 个启动器应用：{APPS_DIR}", f"✓ Rebuilt {len(built)} launcher app(s): {APPS_DIR}"))
+    return 0
+
+
+def cmd_completions(args: argparse.Namespace) -> int:
+    shell = args.shell
+    if shell == "zsh":
+        script = r"""#compdef codex-multi
+_codex_multi() {
+  local -a subcmds profiles
+  subcmds=(
+    'status:Show running PIDs, history sharing & signed-in accounts'
+    'open:Launch or focus a profile window (or --all)'
+    'quit:Gracefully stop a profile window (or --all)'
+    'tile:Auto-arrange running Codex windows into a screen grid'
+    'init:Initialize profiles and build macOS launcher apps'
+    'add:Add a new isolated account profile'
+    'rename:Rename a profile and rebuild its launcher icon'
+    'remove:Remove a profile launcher'
+    'sync-config:Sync config.toml and sidebar state from primary'
+    'rebuild-apps:Regenerate color-badged .app launchers'
+    'doctor:Check macOS environment, stale locks & dependencies'
+    'completions:Print shell completion script'
+  )
+  if (( CURRENT == 2 )); then
+    _describe 'command' subcmds
+    return
+  fi
+  case "${words[2]}" in
+    open|quit|rename|remove)
+      if [[ -f "${CODEX_MULTI_HOME:-$HOME/.codex-profiles}/profiles.json" ]]; then
+        profiles=(${(f)"$(/usr/bin/python3 -c 'import json,os,pathlib; p=pathlib.Path(os.environ.get("CODEX_MULTI_HOME", os.path.expanduser("~/.codex-profiles")))/"profiles.json"; print("\n".join(x["name"] for x in json.loads(p.read_text())["profiles"]))' 2>/dev/null)"})
+        _arguments '*:profile:('"$profiles"')' '--all[Apply to all profiles]'
+      fi
+      ;;
+  esac
+}
+compdef _codex_multi codex-multi
+"""
+        print(script.strip())
+        return 0
+
+    script_bash = r"""_codex_multi_completions() {
+  local cur prev cmds
+  COMPREPLY=()
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  cmds="status open quit tile init add rename remove sync-config rebuild-apps doctor completions"
+  if [[ ${COMP_CWORD} -eq 1 ]]; then
+    COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
+    return 0
+  fi
+}
+complete -F _codex_multi_completions codex-multi
+"""
+    print(script_bash.strip())
     return 0
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    print(f"codex-multi 环境自检 (v{__version__})")
+    print(tr(f"codex-multi 环境自检 (v{__version__})", f"codex-multi Environment Check (v{__version__})"))
     print("-" * 60)
     ok_all = True
 
     if sys.platform != "darwin":
-        print("✗ 操作系统: 当前仅支持 macOS")
+        print(tr("✗ 操作系统: 当前仅支持 macOS", "✗ OS: Only macOS is supported"))
         ok_all = False
     else:
-        print("✓ 操作系统: macOS")
+        print("✓ OS: macOS")
 
     app_path = resolve_codex_app_path()
     if app_path:
         icns = resolve_base_icns_path(app_path)
-        print(f"✓ Codex 客户端: {app_path} (图标源: {icns.name if icns else '未找到'})")
+        icon_name = icns.name if icns else tr("未找到", "missing")
+        print(tr(f"✓ Codex 客户端: {app_path} (图标源: {icon_name})", f"✓ Codex App: {app_path} (icon: {icon_name})"))
     else:
-        print("✗ Codex 客户端: 未在 /Applications 找到 ChatGPT.app 或 Codex.app")
+        print(
+            tr(
+                "✗ Codex 客户端: 未在 /Applications 找到 ChatGPT.app 或 Codex.app",
+                "✗ Codex App: Neither ChatGPT.app nor Codex.app found in /Applications",
+            )
+        )
         ok_all = False
 
-    for tool in ["swift", "iconutil", "osascript", "sqlite3"]:
+    for tool in ("swift", "iconutil", "osascript", "sqlite3"):
         path = shutil.which(tool)
         if path:
-            print(f"✓ 系统工具 {tool:<9}: {path}")
+            print(f"✓ {tool:<12}: {path}")
         else:
-            print(f"! 系统工具 {tool:<9}: 未找到（彩色角标编译或数据库同步可能降级）")
+            print(f"! {tool:<12}: {tr('未找到', 'missing')}")
 
     swift_script = resolve_icon_swift_script()
-    print(f"{'✓' if swift_script.exists() else '!'} 角标渲染脚本: {swift_script}")
-    print(f"{'✓' if PRIMARY_CODEX_HOME.exists() else '!'} 主客户端配置目录: {PRIMARY_CODEX_HOME}")
+    print(f"{'✓' if swift_script.exists() else '!'} Icon Script : {swift_script}")
+    print(f"{'✓' if PRIMARY_CODEX_HOME.exists() else '!'} Primary Home: {PRIMARY_CODEX_HOME}")
+
+    # Auto-clean any stale locks for stopped isolated profiles
+    if REGISTRY_PATH.exists():
+        reg = load_registry()
+        healed = 0
+        for p in reg.get("profiles", []):
+            if p.get("mode") != "primary" and get_running_pid(p) is None:
+                if clean_stale_singleton_locks(p):
+                    healed += 1
+        if healed:
+            print(
+                tr(
+                    f"✓ 锁自愈检查: 已自动清理 {healed} 个未运行分身的残留 SingletonLock",
+                    f"✓ Lock Health : Auto-cleaned stale SingletonLock in {healed} stopped profile(s)",
+                )
+            )
+        else:
+            print(tr("✓ 锁健康度  : 所有分身无残留死锁", "✓ Lock Health : Clean (no stale locks)"))
 
     path_dirs = os.environ.get("PATH", "").split(os.pathsep)
     local_bin = str(HOME / ".local" / "bin")
     if local_bin in path_dirs:
-        print(f"✓ PATH 检查: {local_bin} 已在 PATH 中")
+        print(tr(f"✓ PATH 检查 : {local_bin} 已在 PATH 中", f"✓ PATH Check  : {local_bin} is on PATH"))
     else:
-        print(f"! PATH 提示: 建议将 `export PATH=\"$HOME/.local/bin:$PATH\"` 加入 ~/.zshrc")
+        print(
+            tr(
+                "! PATH 提示 : 建议将 `export PATH=\"$HOME/.local/bin:$PATH\"` 加入 ~/.zshrc",
+                "! PATH Hint   : Add `export PATH=\"$HOME/.local/bin:$PATH\"` to ~/.zshrc",
+            )
+        )
 
     print("-" * 60)
-    print("自检通过！" if ok_all else "自检发现缺失项，请根据上方提示检查客户端安装状态。")
+    print(
+        tr("自检通过！", "All checks passed!")
+        if ok_all
+        else tr("自检发现缺失项，请根据上方提示检查客户端安装状态。", "Some checks failed; see messages above.")
+    )
     return 0 if ok_all else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="codex-multi",
-        description="OpenAI Codex / ChatGPT 桌面客户端多账号并行管理工具 (macOS)",
+        description=tr(
+            "OpenAI Codex / ChatGPT 桌面客户端多账号同屏并行管理工具 (macOS)",
+            "Multi-account parallel desktop launcher & session sharing manager for OpenAI Codex / ChatGPT (macOS)",
+        ),
     )
     parser.add_argument("-v", "--version", action="version", version=f"codex-multi {__version__}")
     sub = parser.add_subparsers(dest="cmd")
 
-    p_status = sub.add_parser("status", help="查看所有账号运行状态、历史共享健康度与登录身份")
-    p_status.add_argument("--full-email", action="store_true", help="显示完整邮箱地址（默认脱敏保护隐私）")
+    p_status = sub.add_parser("status", help=tr("查看所有账号运行状态、历史共享健康度与登录身份", "Show running PIDs, sharing health, and signed-in accounts"))
+    p_status.add_argument("--full-email", action="store_true", help=tr("显示完整邮箱地址（默认脱敏）", "Show unmasked email addresses"))
 
-    p_init = sub.add_parser("init", help="初始化分身目录与启动图标（支持直接传入多个账号名一键建好）")
-    p_init.add_argument("accounts", nargs="*", help="可选：依次传入『主账号名 分身1 分身2 ...』一键批量创建")
-    p_init.add_argument("--isolated-history", action="store_true", help="新建分身时使用独立历史模式（不共享主账号会话）")
-    p_init.add_argument("--sync-config", action="store_true", help="强制从主账号重新同步配置与历史目录缓存")
-    p_init.add_argument("--no-apps", action="store_true", help="跳过生成 .app 启动器")
+    p_init = sub.add_parser("init", help=tr("初始化分身目录与启动图标（支持直接传入多个账号名一键创建）", "Initialize profiles & build .app launchers (accepts multiple profile names)"))
+    p_init.add_argument("accounts", nargs="*", help=tr("可选：依次传入『主账号名 分身1 分身2 ...』", "Optional: PrimaryName Profile2 Profile3 ..."))
+    p_init.add_argument("--isolated-history", action="store_true", help=tr("新建分身使用独立历史模式", "Do not share primary projects/history"))
+    p_init.add_argument("--sync-config", action="store_true", help=tr("强制重新同步配置与历史目录缓存", "Force re-sync config.toml and catalog cache"))
+    p_init.add_argument("--no-apps", action="store_true", help=tr("跳过生成 .app 启动器", "Skip building macOS .app launchers"))
 
-    p_open = sub.add_parser("open", help="打开或聚焦指定账号窗口（或 --all 一键全开）")
-    p_open.add_argument("target", nargs="?", help="账号名称、英文标识或序号（如 2）")
-    p_open.add_argument("--all", action="store_true", help="错峰一键打开全部尚未运行的账号窗口")
-    p_open.add_argument("--delay", type=float, default=1.4, help="一键全开时的错峰间隔秒数（默认 1.4s）")
+    p_open = sub.add_parser("open", help=tr("打开或聚焦指定账号窗口（或 --all 一键全开）", "Launch or focus a profile window (or --all)"))
+    p_open.add_argument("target", nargs="?", help=tr("账号名称、英文标识或序号（如 2）", "Profile name, slug, or 1-based index"))
+    p_open.add_argument("--all", action="store_true", help=tr("错峰一键打开全部尚未运行的账号窗口", "Launch all stopped profiles with staggered delay"))
+    p_open.add_argument("--delay", type=float, default=1.4, help=tr("错峰间隔秒数（默认 1.4s）", "Stagger delay in seconds (default: 1.4)"))
 
-    p_quit = sub.add_parser("quit", help="平滑关闭指定账号窗口（不影响其他并行账号）")
-    p_quit.add_argument("target", nargs="?", help="账号名称、英文标识或序号")
-    p_quit.add_argument("--all", action="store_true", help="退出所有分身窗口")
-    p_quit.add_argument("--include-primary", action="store_true", help="配合 --all 时一并退出主客户端")
+    p_quit = sub.add_parser("quit", help=tr("平滑关闭指定账号窗口（不影响其他并行账号）", "Gracefully stop a profile window without affecting others"))
+    p_quit.add_argument("target", nargs="?", help=tr("账号名称、英文标识或序号", "Profile name, slug, or index"))
+    p_quit.add_argument("--all", action="store_true", help=tr("退出所有分身窗口", "Quit all isolated profile windows"))
+    p_quit.add_argument("--include-primary", action="store_true", help=tr("配合 --all 时一并退出主客户端", "Also quit primary window when using --all"))
 
-    p_add = sub.add_parser("add", help="扩容新增一个并行账号分身")
-    p_add.add_argument("name", help="账号显示名称（支持中文/英文，如 备用1 / work）")
-    p_add.add_argument("--slug", help="自定义目录英文标识")
-    p_add.add_argument("--badge", help="图标右下角角标文字（建议 1~4 字）")
-    p_add.add_argument("--color", help="角标十六进制颜色（如 #0891B2）")
-    p_add.add_argument("--isolated-history", action="store_true", help="不共享主账号的本地项目与历史会话记录")
-    p_add.add_argument("--no-share-skills", action="store_true", help="不软链接共享主账号的 AGENTS.md / skills / rules")
+    sub.add_parser("tile", help=tr("将当前正在运行的所有 Codex 窗口自动按屏幕网格平铺分屏", "Tile all running Codex windows into a clean screen grid"))
 
-    p_rename = sub.add_parser("rename", help="重命名已有账号并同步更新桌面图标")
-    p_rename.add_argument("old_name", help="原账号名称、标识或序号")
-    p_rename.add_argument("new_name", help="新账号显示名称")
-    p_rename.add_argument("--badge", help="自定义新角标文字")
-    p_rename.add_argument("--color", help="自定义新角标颜色（如 #7C3AED）")
+    p_add = sub.add_parser("add", help=tr("扩容新增一个并行账号分身", "Add a new isolated account profile"))
+    p_add.add_argument("name", help=tr("账号显示名称（支持中文/英文）", "Display name for the new profile"))
+    p_add.add_argument("--slug", help=tr("自定义目录英文标识", "Custom ASCII folder slug"))
+    p_add.add_argument("--badge", help=tr("图标右下角角标文字（建议 1~4 字）", "Custom icon badge text (1-4 chars)"))
+    p_add.add_argument("--color", help=tr("角标十六进制颜色（如 #0891B2）", "Badge hex color (e.g. #0891B2)"))
+    p_add.add_argument("--isolated-history", action="store_true", help=tr("不共享主账号的本地项目与历史记录", "Isolate local projects & conversation history"))
+    p_add.add_argument("--no-share-skills", action="store_true", help=tr("不软链接共享主账号的 AGENTS.md / skills / rules", "Do not symlink primary AGENTS.md / skills / rules"))
 
-    p_remove = sub.add_parser("remove", help="移除指定分身账号的启动器（默认保留本地数据防误删）")
-    p_remove.add_argument("name", help="要移除的分身账号名称、标识或序号")
-    p_remove.add_argument("--purge", action="store_true", help="同时彻底删除该分身的本地目录与登录凭据")
+    p_rename = sub.add_parser("rename", help=tr("重命名已有账号并同步更新桌面图标", "Rename a profile and rebuild its launcher app"))
+    p_rename.add_argument("old_name", help=tr("原账号名称、标识或序号", "Current profile name, slug, or index"))
+    p_rename.add_argument("new_name", help=tr("新账号显示名称", "New display name"))
+    p_rename.add_argument("--badge", help=tr("自定义新角标文字", "Custom badge text"))
+    p_rename.add_argument("--color", help=tr("自定义新角标颜色", "Custom badge hex color"))
 
-    sub.add_parser("sync-config", help="将主账号最新的 config.toml、侧边栏项目与本地会话索引同步到所有分身")
-    sub.add_parser("rebuild-apps", help="重新生成 ~/Applications/Codex Multi 下的全部彩色角标图标")
-    sub.add_parser("doctor", help="检查 macOS 客户端环境、依赖工具与 PATH 配置")
+    p_remove = sub.add_parser("remove", help=tr("移除指定分身账号启动器（默认保留本地数据防误删）", "Remove a profile launcher (preserves local data unless --purge)"))
+    p_remove.add_argument("name", help=tr("要移除的分身账号名称、标识或序号", "Profile name, slug, or index"))
+    p_remove.add_argument("--purge", action="store_true", help=tr("同时彻底删除该分身的本地目录与登录凭据", "Permanently delete the profile directory and credentials"))
+
+    sub.add_parser("sync-config", help=tr("将主账号最新的 config.toml、侧边栏项目与会话索引同步到所有分身", "Sync config.toml, sidebar projects, and catalog index to all profiles"))
+    sub.add_parser("rebuild-apps", help=tr("重新生成 ~/Applications/Codex Multi 下的全部彩色角标图标", "Rebuild all color-badged macOS .app launchers"))
+    sub.add_parser("doctor", help=tr("检查 macOS 客户端环境、清理残留死锁并校验依赖", "Verify macOS setup, auto-clean stale locks, and check PATH"))
+
+    p_comp = sub.add_parser("completions", help=tr("输出 Zsh / Bash 命令行自动补全脚本", "Output shell completion script for zsh or bash"))
+    p_comp.add_argument("shell", nargs="?", choices=["zsh", "bash"], default="zsh", help="Target shell (default: zsh)")
 
     return parser
 
@@ -1165,28 +1650,26 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     cmd = args.cmd or "status"
+    dispatch = {
+        "init": cmd_init,
+        "open": cmd_open,
+        "quit": cmd_quit,
+        "tile": cmd_tile,
+        "add": cmd_add,
+        "rename": cmd_rename,
+        "remove": cmd_remove,
+        "sync-config": cmd_sync_config,
+        "rebuild-apps": cmd_rebuild_apps,
+        "doctor": cmd_doctor,
+        "completions": cmd_completions,
+    }
     if cmd == "status":
         if not hasattr(args, "full_email"):
             args.full_email = False
         return cmd_status(args)
-    if cmd == "init":
-        return cmd_init(args)
-    if cmd == "open":
-        return cmd_open(args)
-    if cmd == "quit":
-        return cmd_quit(args)
-    if cmd == "add":
-        return cmd_add(args)
-    if cmd == "rename":
-        return cmd_rename(args)
-    if cmd == "remove":
-        return cmd_remove(args)
-    if cmd == "sync-config":
-        return cmd_sync_config(args)
-    if cmd == "rebuild-apps":
-        return cmd_rebuild_apps(args)
-    if cmd == "doctor":
-        return cmd_doctor(args)
+    handler = dispatch.get(cmd)
+    if handler:
+        return handler(args)
     parser.print_help()
     return 1
 

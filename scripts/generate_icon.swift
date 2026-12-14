@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-// 用法: swift generate_icon.swift <base_icns> <badge_text> <hex_color> <output_icns>
+// Usage: swift generate_icon.swift <base_icns> <badge_text> <hex_color> <output_icns>
 guard CommandLine.arguments.count >= 5 else {
     fputs("Usage: swift generate_icon.swift <base_icns> <badge_text> <hex_color> <output_icns>\n", stderr)
     exit(1)
@@ -17,8 +17,13 @@ func colorFromHex(_ hex: String) -> NSColor {
     if cleaned.hasPrefix("#") {
         cleaned.removeFirst()
     }
-    var rgb: UInt64 = 0
-    Scanner(string: cleaned).scanHexInt64(&rgb)
+    if cleaned.count == 3 {
+        let chars = Array(cleaned)
+        cleaned = String([chars[0], chars[0], chars[1], chars[1], chars[2], chars[2]])
+    }
+    guard cleaned.count == 6, let rgb = UInt64(cleaned, radix: 16) else {
+        return NSColor(srgbRed: 0.145, green: 0.388, blue: 0.922, alpha: 1.0)
+    }
     let r = CGFloat((rgb >> 16) & 0xFF) / 255.0
     let g = CGFloat((rgb >> 8) & 0xFF) / 255.0
     let b = CGFloat(rgb & 0xFF) / 255.0
@@ -57,7 +62,7 @@ func renderIconPNG(pixelSize: Int, to url: URL) throws {
     NSGraphicsContext.current = ctx
     ctx.imageInterpolation = .high
 
-    // 1. 绘制原版 Codex / ChatGPT 图标底图
+    // 1. Base official app icon
     baseImage.draw(
         in: NSRect(x: 0, y: 0, width: px, height: px),
         from: .zero,
@@ -65,7 +70,7 @@ func renderIconPNG(pixelSize: Int, to url: URL) throws {
         fraction: 1.0
     )
 
-    // 2. 计算右下角高辨识度角标尺寸
+    // 2. High-contrast bottom-right rounded pill badge
     let charCount = badgeText.count
     let badgeHeight = max(px * 0.34, 6.0)
     let widthRatio: CGFloat
@@ -74,7 +79,7 @@ func renderIconPNG(pixelSize: Int, to url: URL) throws {
     } else if charCount == 2 {
         widthRatio = 0.52
     } else {
-        widthRatio = min(0.76, 0.30 + CGFloat(charCount) * 0.115)
+        widthRatio = min(0.78, 0.30 + CGFloat(charCount) * 0.115)
     }
     let badgeWidth = max(px * widthRatio, badgeHeight)
     let margin = px * 0.04
@@ -86,7 +91,6 @@ func renderIconPNG(pixelSize: Int, to url: URL) throws {
     )
     let radius = badgeHeight * 0.38
 
-    // 阴影与白色描边
     let shadow = NSShadow()
     shadow.shadowColor = NSColor(calibratedWhite: 0.0, alpha: 0.42)
     shadow.shadowBlurRadius = max(1.0, px * 0.035)
@@ -105,7 +109,7 @@ func renderIconPNG(pixelSize: Int, to url: URL) throws {
     NSColor.white.withAlphaComponent(0.95).setStroke()
     borderPath.stroke()
 
-    // 3. 绘制清晰文字（兼顾中英文粗体）
+    // 3. Crisp bold CJK / Latin badge typography
     if pixelSize >= 32 {
         var fontSize = badgeHeight * (charCount <= 2 ? 0.56 : 0.46)
         let fontName = "PingFangSC-Semibold"
@@ -128,9 +132,10 @@ func renderIconPNG(pixelSize: Int, to url: URL) throws {
             textSize = (badgeText as NSString).size(withAttributes: attrs)
         }
 
+        let opticalOffset = badgeHeight * 0.02
         let textRect = NSRect(
             x: badgeRect.origin.x,
-            y: badgeRect.origin.y + (badgeRect.height - textSize.height) / 2.0,
+            y: badgeRect.origin.y + (badgeRect.height - textSize.height) / 2.0 - opticalOffset,
             width: badgeRect.width,
             height: textSize.height
         )
