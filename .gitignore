@@ -1,0 +1,32 @@
+# macOS 与 Python 常规忽略
+.DS_Store
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# 严禁提交任何个人账号凭据、本地数据库、日志或会话数据
+auth.json
+auth.json.*
+profiles.json
+config.toml
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.db-shm
+*.db-wal
+*.jsonl
+*.log
+*.pem
+*.key
+.env
+.env.*
+
+# 本地构建临时图标与测试产物
+*.iconset/
+*.icns
+*.app/
+backup_*/
+local_backups/
